@@ -16,6 +16,106 @@ fn refuse(reason: &str) -> BleachError {
 }
 
 pub fn mask(image: &mut RgbaImage) -> Result<String, BleachError> {
+    mask_with_observer(image, |_| {})
+}
+
+struct Cluster {
+    strong: bool,
+    bounds: [u32; 4],
+    sums: [u64; 4],
+    votes: u64,
+}
+
+impl Cluster {
+    // Move halfway toward the mean edge, rounding outwards. Protect clipped edges.
+    fn fused(self, frame: [u32; 2]) -> [u32; 4] {
+        let mut edges = self.bounds;
+        if self.votes < 3 {
+            return edges;
+        }
+        for (i, edge) in edges.iter_mut().enumerate() {
+            let axis = i % 2;
+            if *edge == 0 || *edge == frame[axis] {
+                continue;
+            }
+            let span = self.bounds[axis + 2] - self.bounds[axis];
+            let delta = self.sums[i].abs_diff(u64::from(*edge) * self.votes);
+            let trim = ((delta / (2 * self.votes)) as u32).min(span / 10);
+            if i < 2 {
+                *edge += trim;
+            } else {
+                *edge -= trim;
+            }
+        }
+        edges
+    }
+}
+
+fn area([l, t, r, b]: [u32; 4]) -> u64 {
+    u64::from(r - l) * u64::from(b - t)
+}
+
+fn intersection([l, t, r, b]: [u32; 4], [x, y, right, bottom]: [u32; 4]) -> u64 {
+    u64::from(r.min(right).saturating_sub(l.max(x)))
+        * u64::from(b.min(bottom).saturating_sub(t.max(y)))
+}
+
+fn consolidate(mut boxes: Vec<([u32; 4], bool)>, frame: [u32; 2]) -> Vec<[u32; 4]> {
+    boxes.sort_unstable();
+    let mut masks: Vec<Cluster> = Vec::new();
+    for (bounds @ [l, t, r, b], strong) in boxes {
+        let duplicate = masks.iter_mut().find(|cluster| {
+            let overlap = intersection(bounds, cluster.bounds);
+            overlap * 3 >= area(bounds) + area(cluster.bounds)
+        });
+        if let Some(cluster) = duplicate {
+            let [x, y, right, bottom] = cluster.bounds;
+            cluster.bounds = [l.min(x), t.min(y), r.max(right), b.max(bottom)];
+            cluster.votes += 1;
+            cluster.strong |= strong;
+            for (sum, edge) in cluster.sums.iter_mut().zip([l, t, r, b]) {
+                *sum += u64::from(edge);
+            }
+        } else {
+            masks.push(Cluster {
+                bounds,
+                strong,
+                sums: bounds.map(u64::from),
+                votes: 1,
+            });
+        }
+    }
+    // Only retained, better-supported clusters can suppress weak duplicates.
+    masks.sort_by_key(|m| std::cmp::Reverse((m.strong, m.votes)));
+    let mut kept: Vec<Cluster> = Vec::new();
+    for candidate in masks {
+        let redundant = !candidate.strong && kept.iter().any(|anchor| {
+            if anchor.votes < 3 || anchor.votes <= candidate.votes {
+                return false;
+            }
+            let a = area(anchor.bounds);
+            let b = area(candidate.bounds);
+            let overlap = intersection(anchor.bounds, candidate.bounds);
+            if b >= 4 * a {
+                // A lone oversized hypothesis enclosing a confirmed face.
+                return candidate.votes == 1 && anchor.strong && overlap == a;
+            }
+            // Offset duplicates of similar scale. Do not suppress small nested faces.
+            a <= 2 * b && b <= 2 * a && overlap * 5 >= 2 * a.min(b)
+        });
+        if !redundant {
+            kept.push(candidate);
+        }
+    }
+    let mut result: Vec<_> = kept.into_iter().map(|m| m.fused(frame)).collect();
+    result.sort_unstable();
+    result
+}
+
+fn mask_with_observer(
+    image: &mut RgbaImage,
+    mut observe: impl FnMut([u32; 4]),
+) -> Result<String, BleachError> {
     if sha256_hex(MODEL) != HASH {
         return Err(refuse("model checksum mismatch"));
     }
@@ -43,7 +143,7 @@ pub fn mask(image: &mut RgbaImage) -> Result<String, BleachError> {
         return Err(refuse("too small or narrow for detector"));
     }
     let mut gray = imageops::resize(&imageops::grayscale(image), sw, sh, imageops::Triangle);
-    let mut count = 0;
+    let mut boxes = Vec::new();
     let mut strong = false;
     let (nw, nh) = (scale(w, 576), scale(h, 576));
     let neural = yunet::scan(image, (nw, nh))?;
@@ -69,8 +169,7 @@ pub fn mask(image: &mut RgbaImage) -> Result<String, BleachError> {
         }
         candidates.extend(hits.into_iter().map(|hit| (hit, nw, nh)));
         for (hit, sw, sh) in candidates {
-            count += 1;
-            if count > 256 {
+            if boxes.len() >= 256 {
                 return Err(refuse("too many candidates"));
             }
             strong |= hit.strong;
@@ -86,7 +185,7 @@ pub fn mask(image: &mut RgbaImage) -> Result<String, BleachError> {
                 return Err(refuse("invalid detection bounds"));
             }
             let expand = |low: i64, high: i64, src: u32, dst: u32| {
-                let pad = (high - low + 1) / 2;
+                let pad = (2 * (high - low) + 4) / 5;
                 let s = i64::from(src);
                 let d = i64::from(dst);
                 (
@@ -96,11 +195,7 @@ pub fn mask(image: &mut RgbaImage) -> Result<String, BleachError> {
             };
             let (left, right) = expand(l, r, sw, w);
             let (top, end) = expand(t, bottom, sh, h);
-            for row in top..end {
-                for col in left..right {
-                    image.put_pixel(col, row, Rgba([0, 0, 0, 255]));
-                }
-            }
+            boxes.push(([left, top, right, end], hit.strong));
         }
         if turn < 3 {
             gray = imageops::rotate90(&gray);
@@ -109,8 +204,19 @@ pub fn mask(image: &mut RgbaImage) -> Result<String, BleachError> {
     if !strong {
         return Err(refuse("no confident detection; faces may still be present"));
     }
+    let count = boxes.len();
+    let masks = consolidate(boxes, [w, h]);
+    let painted = masks.len();
+    for [left, top, right, end] in masks {
+        observe([left, top, right, end]);
+        for row in top..end {
+            for col in left..right {
+                image.put_pixel(col, row, Rgba([0, 0, 0, 255]));
+            }
+        }
+    }
     Ok(format!(
-        "Experimental Seeta + YuNet masking v2: {count} candidate boxes ({neural_count} YuNet, including overlaps), 50% padding per side, opaque white composite, black masks. Four rotations at {sw}x{sh} and {nw}x{nh}. Can miss small, partial, tilted or profile faces. Visual review required before sharing. Metadata verification does not verify anonymity."
+        "Experimental Seeta + YuNet masking v5: {count} candidate boxes ({neural_count} YuNet, including overlaps), {painted} masks, 40% padding per side before weak duplicate suppression and consensus fusion, opaque white composite, black masks. Four rotations at {sw}x{sh} and {nw}x{nh}. Can miss small, partial, tilted or profile faces. Visual review required before sharing. Metadata verification does not verify anonymity."
     ))
 }
 
@@ -119,6 +225,55 @@ mod tests {
     use super::*;
     use bleach_core::{ScrubOptions, scrub_with_image_filter, verify_receipt_json};
     use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+
+    #[test]
+    #[ignore = "local benchmark; requires BLEACH_SCORE_IMAGE"]
+    fn dump_scoring_boxes() {
+        let bytes = std::fs::read(std::env::var_os("BLEACH_SCORE_IMAGE").unwrap()).unwrap();
+        let filter = |image: &mut RgbaImage| {
+            let mut boxes = Vec::new();
+            let note = mask_with_observer(image, |b| boxes.push(b))?;
+            println!("FACE_BOXES={}", serde_json::to_string(&boxes).unwrap());
+            Ok(note)
+        };
+        scrub_with_image_filter(&bytes, ScrubOptions::default(), None, None, Some(filter)).unwrap();
+    }
+
+    #[test]
+    fn reject_weak_enclosure_and_satellites() {
+        let face = [40, 40, 80, 80];
+        let giant = [0, 0, 120, 120];
+        let shifted = [64, 40, 104, 80];
+        let neighbor = [79, 40, 119, 80];
+        let mut boxes = vec![(face, true); 6];
+        boxes.extend([(giant, false), (shifted, false), (neighbor, false)]);
+        assert_eq!(consolidate(boxes, [120, 120]), vec![face, neighbor]);
+        for other in [giant, shifted, [50, 50, 60, 60]] {
+            let mut boxes = vec![(face, true); 6];
+            boxes.push((other, true));
+            assert_eq!(consolidate(boxes, [120, 120]).len(), 2);
+        }
+    }
+
+    #[test]
+    fn consensus_limits_outlier_padding() {
+        let a = ([10, 10, 50, 50], false);
+        let b = ([16, 10, 56, 50], false);
+        assert_eq!(consolidate(vec![a, a, b], [80, 80]), vec![[11, 10, 54, 50]]);
+        assert_eq!(consolidate(vec![a, b], [80, 80]), vec![[10, 10, 56, 50]]);
+        assert_eq!(consolidate(vec![a, a, b], [56, 80]), vec![[11, 10, 56, 50]]);
+    }
+
+    #[test]
+    fn consolidate_preserves_edges_and_neighbors() {
+        let a = [0, 0, 20, 20];
+        let b = [2, 1, 22, 21];
+        let neighbor = [18, 0, 38, 20];
+        for boxes in [vec![a, b, a, neighbor], vec![neighbor, b, a, a]] {
+            let hits = boxes.into_iter().map(|b| (b, false)).collect();
+            assert_eq!(consolidate(hits, [40, 40]), vec![[0, 0, 22, 21], neighbor]);
+        }
+    }
 
     fn portrait(size: u32) -> RgbaImage {
         image::load_from_memory(include_bytes!(

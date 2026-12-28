@@ -38,7 +38,10 @@ Exit 0 and `verified_clean` concern metadata findings, NOT face coverage.
 
 - `crates/bleach-cli/src/faces.rs`: white alpha composite; Seeta cascade;
   four quarter-turns; inverse half-open coordinate transforms; outward rounding;
-  50% padding on each side; opaque black pixel replacement.
+  40% padding on each side; opaque black pixel replacement. Version 5 sorts padded
+  boxes and merges each into the first cluster with IoU >= 0.5. With three or more
+  candidates, each retained non-frame edge moves halfway toward its mean, rounded outward
+  and capped at 10% of the corresponding span. These votes can be correlated.
 - `crates/bleach-cli/src/faces/yunet.rs`: CPU ONNX inference via pinned
   `tract-onnx =0.22.1`; four BGR inputs on a centered 640-square canvas with a
   576px long side. Keep overlapping boxes and weak predictions from 0.35;
@@ -58,7 +61,40 @@ Exit 0 and `verified_clean` concern metadata findings, NOT face coverage.
 Both model byte arrays are checksum-verified before use. Model parsing/optimization
 currently runs per image; this is an experiment rather than an optimized batch engine.
 
-## Recorded evaluation, not a population benchmark
+## Local meeting benchmark
+
+Run `uv run experiments/face-masking/score.py SAMPLE_FOLDER` with `meeting-group.jpg`
+and the annotated `meeting-scoring-base.png` in that folder. Only the original JPEG
+goes to the Rust detector. The ignored Rust test reports final painted rectangles.
+The JSON report includes input hashes; compare only identical inputs and rubrics.
+
+`meeting-v2` scores nine red boxes by one-to-one maximum total IoU (100 points),
+then nine optional green boxes on unused predictions (IoU >= 0.5, up to 10 bonus).
+Subtract one point per prediction intersecting neither color and up to ten times
+the fraction of redundant pixel writes among red-intersecting predictions.
+Require full red pixel coverage separately and recheck all three scenes below.
+
+Version 3 scored 15.94 vs 6.75 with 16 vs 88 painted boxes. Red coverage stayed
+9/9, with no green bonus. Mean matched red IoU declined from 23.12% to 19.85%:
+merged boxes can fit less tightly than the best individual duplicate. The 20%
+padding trial scored 27.66 but lost three previously covered historical labels.
+At 40%, the missed label indices stayed unchanged and outside-label black fell
+to 7.38% (staff), 14.49% (group), and 7.52% (work).
+
+Version 4 scored 17.26 with 16 masks, 9/9 red fully covered, no qualifying green
+matches and three off-target masks. Mean matched red IoU was 21.13%. The same
+four historical labels remained incomplete; outside-label black fell to 6.90%
+(staff), 13.87% (group), and 6.19% (work). These are development scenes, not
+independent validation. Trimming padding can expose faces on other inputs.
+
+Version 5 suppresses weak offset duplicates against better-supported clusters and
+weak singleton enclosures at least four times the area of a fully contained strong
+cluster with at least three votes. This can lose nearby weak faces; review manually.
+Score: 18.13, one mask per red target, three additional off-target masks. The giant
+mask in v4 escaped the off-target penalty by enclosing a red target, so also inspect
+mask multiplicity and outside-label black (staff 4.65%, group 7.18%, work 6.19%).
+
+## Recorded evaluation (v2), not a population benchmark
 
 The earlier local evaluation labeled 23 visible face/cheek/ear rectangles in three
 public meeting photographs. A rectangle is missed if ANY labeled pixel is not
